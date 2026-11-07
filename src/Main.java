@@ -2,6 +2,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class Main {
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
@@ -44,6 +45,19 @@ public class Main {
         System.out.printf("Took %d ms: %s%n", (System.nanoTime() - start) / 1_000_000, timeoutResults);
 
         System.out.println();
+        System.out.println("--- Retries (" + threads + " threads) ---");
+        List<Job> retryJobs = List.of(
+                new Job("fetch-data",  flaky(2),               List.of(),             3, TIMEOUT),
+                new Job("train-model", sleep(100),             List.of("fetch-data"), 0, TIMEOUT),
+                new Job("upload",      fail("S3 unavailable"), List.of(),             2, TIMEOUT),
+                new Job("notify",      sleep(100),             List.of("upload"),     0, TIMEOUT),
+                new Job("warm-cache",  hangsOnce(),            List.of(),             1, Duration.ofMillis(500))
+        );
+        start = System.nanoTime();
+        Map<String, JobStatus> retryResults = new ConcurrentRunner(threads).run(retryJobs);
+        System.out.printf("Took %d ms: %s%n", (System.nanoTime() - start) / 1_000_000, retryResults);
+
+        System.out.println();
         System.out.println("--- Cycle detection ---");
         List<Job> cyclic = List.of(
                 new Job("a", sleep(10), List.of("b"), 0, TIMEOUT),
@@ -67,6 +81,27 @@ public class Main {
     private static Callable<Void> fail(String message) {
         return () -> {
             throw new RuntimeException(message);
+        };
+    }
+
+    /** Throws on the first {@code failures} calls, then succeeds. */
+    private static Callable<Void> flaky(int failures) {
+        AtomicInteger calls = new AtomicInteger();
+        return () -> {
+            int call = calls.incrementAndGet();
+            if (call <= failures) {
+                throw new RuntimeException("transient failure #" + call);
+            }
+            return null;
+        };
+    }
+
+    /** Hangs on the first call (so it times out), then finishes quickly. */
+    private static Callable<Void> hangsOnce() {
+        AtomicInteger calls = new AtomicInteger();
+        return () -> {
+            Thread.sleep(calls.incrementAndGet() == 1 ? 10_000 : 100);
+            return null;
         };
     }
 }
