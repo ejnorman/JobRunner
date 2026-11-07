@@ -1,5 +1,3 @@
-import java.time.LocalTime;
-import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -10,7 +8,6 @@ import java.util.Map;
  * Timeouts and retries are ignored for now.
  */
 public class SequentialRunner {
-    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm:ss.SSS");
 
     public Map<String, JobStatus> run(List<Job> jobs) {
         DependencyGraph graph = new DependencyGraph(jobs);
@@ -21,7 +18,7 @@ public class SequentialRunner {
                     .allMatch(dep -> results.get(dep) == JobStatus.SUCCEEDED);
             if (!depsSucceeded) {
                 results.put(job.getId(), JobStatus.SKIPPED);
-                log(job.getId(), JobStatus.SKIPPED, 0, "a dependency did not succeed");
+                JobLog.log(job.getId(), JobStatus.SKIPPED, 0, "a dependency did not succeed");
                 continue;
             }
 
@@ -37,13 +34,8 @@ public class SequentialRunner {
             }
             long elapsedMs = (System.nanoTime() - start) / 1_000_000;
             results.put(job.getId(), status);
-            log(job.getId(), status, elapsedMs, detail);
+            JobLog.log(job.getId(), status, elapsedMs, detail);
         }
         return results;
-    }
-
-    private static void log(String jobId, JobStatus status, long elapsedMs, String detail) {
-        System.out.printf("[%s] %-14s %-9s %5d ms  %s%n",
-                LocalTime.now().format(TIME), jobId, status, elapsedMs, detail);
     }
 }

@@ -6,19 +6,29 @@ import java.util.concurrent.Callable;
 public class Main {
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws InterruptedException {
+        int threads = args.length > 0 ? Integer.parseInt(args[0]) : 4;
+
         // Hardcoded for now; a config file replaces this in a later step.
         List<Job> jobs = List.of(
                 new Job("build",        sleep(500),        List.of(),              0, TIMEOUT),
-                new Job("test",         sleep(300),        List.of("build"),       1, TIMEOUT),
-                new Job("lint",         sleep(200),        List.of("build"),       0, TIMEOUT),
+                new Job("test",         sleep(800),        List.of("build"),       1, TIMEOUT),
+                new Job("lint",         sleep(600),        List.of("build"),       0, TIMEOUT),
                 new Job("deploy",       sleep(100),        List.of("test", "lint"), 0, TIMEOUT),
                 new Job("docs",         fail("docs generator crashed"), List.of(), 0, TIMEOUT),
                 new Job("publish-docs", sleep(100),        List.of("docs"),        0, TIMEOUT)
         );
 
-        Map<String, JobStatus> results = new SequentialRunner().run(jobs);
-        System.out.println("Summary: " + results);
+        System.out.println("--- Sequential ---");
+        long start = System.nanoTime();
+        Map<String, JobStatus> sequential = new SequentialRunner().run(jobs);
+        System.out.printf("Took %d ms: %s%n%n", (System.nanoTime() - start) / 1_000_000, sequential);
+
+        System.out.println("--- Concurrent (" + threads + " threads) ---");
+        start = System.nanoTime();
+        Map<String, JobStatus> concurrent = new ConcurrentRunner(threads).run(jobs);
+        System.out.printf("Took %d ms: %s%n", (System.nanoTime() - start) / 1_000_000, concurrent);
+        System.out.println("Same results as sequential: " + sequential.equals(concurrent));
 
         System.out.println();
         System.out.println("--- Cycle detection ---");
@@ -28,7 +38,7 @@ public class Main {
                 new Job("c", sleep(10), List.of("a"), 0, TIMEOUT)
         );
         try {
-            new SequentialRunner().run(cyclic);
+            new ConcurrentRunner(threads).run(cyclic);
         } catch (IllegalStateException e) {
             System.out.println("Rejected: " + e.getMessage());
         }
