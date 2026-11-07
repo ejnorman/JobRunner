@@ -5,6 +5,11 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -15,7 +20,12 @@ import java.util.concurrent.atomic.AtomicInteger;
  * (If tasks instead blocked on their dependencies inside the pool, a chain
  * longer than the pool size would occupy every thread with waiting tasks and
  * deadlock.)
- * Timeouts and retries are ignored for now.
+ *
+ * Timeouts are enforced by a watchdog thread that cancels (interrupts) a job
+ * that runs too long. Java cancellation is cooperative: a task that ignores
+ * interrupts is still reported TIMED_OUT on time, but keeps its worker thread
+ * busy until it finishes on its own.
+ * Retries are not implemented yet.
  */
 public class ConcurrentRunner {
     private final int threads;
@@ -33,6 +43,18 @@ public class ConcurrentRunner {
         return new Execution(graph, jobs).run();
     }
 
+    private static ScheduledExecutorService createWatchdog() {
+        ScheduledThreadPoolExecutor watchdog = new ScheduledThreadPoolExecutor(1, runnable -> {
+            Thread thread = new Thread(runnable, "timeout-watchdog");
+            thread.setDaemon(true);
+            return thread;
+        });
+        // Most jobs finish in time and cancel their timer; drop those right
+        // away instead of keeping them queued until their deadline.
+        watchdog.setRemoveOnCancelPolicy(true);
+        return watchdog;
+    }
+
     /**
      * The state of a single run. Its fields are read and written by many worker
      * threads at once, so each one is a thread-safe type.
@@ -43,6 +65,7 @@ public class ConcurrentRunner {
         private final DependencyGraph graph;
         private final List<Job> jobs;
         private final ExecutorService pool = Executors.newFixedThreadPool(threads);
+        private final ScheduledExecutorService watchdog = createWatchdog();
         // Job id -> number of its dependencies that haven't finished yet.
         private final Map<String, AtomicInteger> remainingDeps = new ConcurrentHashMap<>();
         private final Map<String, JobStatus> results = new ConcurrentHashMap<>();
@@ -70,6 +93,7 @@ public class ConcurrentRunner {
                 // Normally every task is done by now; if we were interrupted
                 // while waiting, this also interrupts the jobs still running.
                 pool.shutdownNow();
+                watchdog.shutdownNow();
             }
 
             // Report in input order rather than completion order.
@@ -82,19 +106,48 @@ public class ConcurrentRunner {
 
         /** Runs on a worker thread. */
         private void execute(Job job) {
+            // Wrapping the task in a FutureTask gives it a state machine with a
+            // single winner: it either completes or is cancelled, never both.
+            FutureTask<Void> attempt = new FutureTask<>(job.getTask());
             long start = System.nanoTime();
+            // The clock starts when the job starts running, not when it was
+            // queued, so a job waiting for a free thread can't time out.
+            ScheduledFuture<?> timer = watchdog.schedule(
+                    () -> onTimeout(job, attempt), job.getTimeout().toMillis(), TimeUnit.MILLISECONDS);
+
+            attempt.run(); // runs the job's task right here, on this thread
+            timer.cancel(false);
+            long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+
             JobStatus status;
             String detail = "";
-            try {
-                job.getTask().call();
-                status = JobStatus.SUCCEEDED;
-            } catch (Exception e) {
-                status = JobStatus.FAILED;
-                detail = e.toString();
+            switch (attempt.state()) {
+                case SUCCESS -> status = JobStatus.SUCCEEDED;
+                case FAILED -> {
+                    status = JobStatus.FAILED;
+                    detail = attempt.exceptionNow().toString();
+                }
+                case CANCELLED -> {
+                    // The watchdog won and has already reported TIMED_OUT.
+                    // Clear its interrupt so it can't leak into this thread's next job.
+                    Thread.interrupted();
+                    return;
+                }
+                default -> throw new IllegalStateException("task still running after run()");
             }
-            long elapsedMs = (System.nanoTime() - start) / 1_000_000;
             JobLog.log(job.getId(), status, elapsedMs, detail);
             complete(job.getId(), status);
+        }
+
+        /** Runs on the watchdog thread when a job's timeout expires. */
+        private void onTimeout(Job job, FutureTask<Void> attempt) {
+            // cancel() succeeds only if the task hasn't completed yet, so a job
+            // that finishes at this exact moment is still reported only once.
+            if (attempt.cancel(true)) { // true = interrupt the worker running it
+                JobLog.log(job.getId(), JobStatus.TIMED_OUT, job.getTimeout().toMillis(),
+                        "exceeded timeout of " + job.getTimeout().toMillis() + " ms");
+                complete(job.getId(), JobStatus.TIMED_OUT);
+            }
         }
 
         private void complete(String jobId, JobStatus status) {

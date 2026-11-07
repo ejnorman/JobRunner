@@ -31,6 +31,19 @@ public class Main {
         System.out.println("Same results as sequential: " + sequential.equals(concurrent));
 
         System.out.println();
+        // One thread on purpose: "quick" waits in the queue for ~1 s behind
+        // "slow-api", which must not count against its own 1 s timeout.
+        System.out.println("--- Timeouts (1 thread) ---");
+        List<Job> timeoutJobs = List.of(
+                new Job("slow-api", sleep(3000), List.of(),           0, Duration.ofSeconds(1)),
+                new Job("report",   sleep(100),  List.of("slow-api"), 0, Duration.ofSeconds(1)),
+                new Job("quick",    sleep(200),  List.of(),           0, Duration.ofSeconds(1))
+        );
+        start = System.nanoTime();
+        Map<String, JobStatus> timeoutResults = new ConcurrentRunner(1).run(timeoutJobs);
+        System.out.printf("Took %d ms: %s%n", (System.nanoTime() - start) / 1_000_000, timeoutResults);
+
+        System.out.println();
         System.out.println("--- Cycle detection ---");
         List<Job> cyclic = List.of(
                 new Job("a", sleep(10), List.of("b"), 0, TIMEOUT),
