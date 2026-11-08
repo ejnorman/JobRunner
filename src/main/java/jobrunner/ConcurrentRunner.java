@@ -1,3 +1,5 @@
+package jobrunner;
+
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -33,6 +35,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class ConcurrentRunner {
     private static final long BASE_BACKOFF_MS = 100;
     private static final long MAX_BACKOFF_MS = 5_000;
+    private static final long SHUTDOWN_GRACE_SECONDS = 5;
 
     private final int threads;
 
@@ -108,6 +111,13 @@ public class ConcurrentRunner {
                 // while waiting, this also interrupts the jobs still running.
                 pool.shutdownNow();
                 timer.shutdownNow();
+                // shutdownNow() and cancel() only *request* cancellation. A job
+                // that just timed out may still be cleaning up on its worker
+                // (e.g. killing its OS process). Wait for that, so nothing
+                // outlives the run if the caller exits right after we return.
+                if (!pool.awaitTermination(SHUTDOWN_GRACE_SECONDS, TimeUnit.SECONDS)) {
+                    System.err.println("Warning: some jobs ignored cancellation and are still running");
+                }
             }
 
             // Report in input order rather than completion order.

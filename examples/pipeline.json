@@ -1,0 +1,10 @@
+{
+  "threads": 4,
+  "jobs": [
+    { "id": "build",   "shell": "echo compiling sources",  "timeoutMs": 30000 },
+    { "id": "test",    "sleepMs": 800, "dependsOn": ["build"], "retries": 1, "timeoutMs": 5000 },
+    { "id": "lint",    "sleepMs": 600, "dependsOn": ["build"], "timeoutMs": 5000 },
+    { "id": "package", "shell": "echo packaging",         "dependsOn": ["test", "lint"] },
+    { "id": "deploy",  "shell": "echo deploying to staging", "dependsOn": ["package"] }
+  ]
+}

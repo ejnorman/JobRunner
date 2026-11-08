@@ -1,0 +1,10 @@
+{
+  "threads": 4,
+  "jobs": [
+    { "id": "healthy",  "shell": "echo all good" },
+    { "id": "upload",   "shell": "echo uploading && exit 1", "retries": 2 },
+    { "id": "notify",   "shell": "echo notifying team",      "dependsOn": ["upload"] },
+    { "id": "slow-api", "sleepMs": 3000, "timeoutMs": 1000,  "retries": 1 },
+    { "id": "report",   "sleepMs": 100,  "dependsOn": ["slow-api"] }
+  ]
+}
