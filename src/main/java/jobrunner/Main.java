@@ -37,7 +37,7 @@ public class Main {
             return usageError("missing config file");
         }
 
-        Map<String, JobStatus> results;
+        Map<String, JobResult> results;
         long start = System.nanoTime();
         try {
             ConfigLoader.Config config = ConfigLoader.load(configPath);
@@ -56,8 +56,8 @@ public class Main {
         long elapsedMs = (System.nanoTime() - start) / 1_000_000;
 
         System.out.println();
-        System.out.printf("Finished in %d ms: %s%n", elapsedMs, results);
-        boolean allSucceeded = results.values().stream().allMatch(s -> s == JobStatus.SUCCEEDED);
+        Report.print(System.out, results.values(), elapsedMs);
+        boolean allSucceeded = results.values().stream().allMatch(r -> r.status() == JobStatus.SUCCEEDED);
         return allSucceeded ? 0 : 1;
     }
 

@@ -3,6 +3,7 @@ package jobrunner;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -46,7 +47,7 @@ public class ConcurrentRunner {
         this.threads = threads;
     }
 
-    public Map<String, JobStatus> run(List<Job> jobs) throws InterruptedException {
+    public Map<String, JobResult> run(List<Job> jobs) throws InterruptedException {
         DependencyGraph graph = new DependencyGraph(jobs);
         graph.topologicalOrder(); // fail fast on cycles, before any thread starts
         return new Execution(graph, jobs).run();
@@ -84,7 +85,7 @@ public class ConcurrentRunner {
         private final ScheduledExecutorService timer = createTimer();
         // Job id -> number of its dependencies that haven't finished yet.
         private final Map<String, AtomicInteger> remainingDeps = new ConcurrentHashMap<>();
-        private final Map<String, JobStatus> results = new ConcurrentHashMap<>();
+        private final Map<String, JobResult> results = new ConcurrentHashMap<>();
         // Counted down once per job when it reaches its final status (after
         // any retries, or skipped); the caller waits for zero.
         private final CountDownLatch finished;
@@ -98,11 +99,11 @@ public class ConcurrentRunner {
             this.finished = new CountDownLatch(jobs.size());
         }
 
-        Map<String, JobStatus> run() throws InterruptedException {
+        Map<String, JobResult> run() throws InterruptedException {
             try {
                 for (Job job : jobs) {
                     if (job.getDependsOn().isEmpty()) {
-                        pool.execute(() -> execute(job, 1));
+                        pool.execute(() -> execute(job, 1, 0));
                     }
                 }
                 finished.await();
@@ -121,15 +122,20 @@ public class ConcurrentRunner {
             }
 
             // Report in input order rather than completion order.
-            Map<String, JobStatus> ordered = new LinkedHashMap<>();
+            Map<String, JobResult> ordered = new LinkedHashMap<>();
             for (Job job : jobs) {
                 ordered.put(job.getId(), results.get(job.getId()));
             }
             return ordered;
         }
 
-        /** Runs one attempt of a job on a worker thread. Attempts are numbered from 1. */
-        private void execute(Job job, int attempt) {
+        /**
+         * Runs one attempt of a job on a worker thread. Attempts are numbered from 1;
+         * {@code priorMs} is the time spent in earlier attempts. Carrying it as an
+         * argument, rather than in a shared field, means attempts (which may run
+         * on different threads) share no mutable state.
+         */
+        private void execute(Job job, int attempt, long priorMs) {
             // Wrapping the task in a FutureTask gives it a state machine with a
             // single winner: it either completes or is cancelled, never both.
             FutureTask<Void> task = new FutureTask<>(job.getTask());
@@ -137,7 +143,7 @@ public class ConcurrentRunner {
             // The clock starts when the job starts running, not when it was
             // queued, so a job waiting for a free thread can't time out.
             ScheduledFuture<?> timeout = timer.schedule(
-                    () -> onTimeout(job, attempt, task), job.getTimeout().toMillis(), TimeUnit.MILLISECONDS);
+                    () -> onTimeout(job, attempt, priorMs, task), job.getTimeout().toMillis(), TimeUnit.MILLISECONDS);
 
             task.run(); // runs the job's task right here, on this thread
             timeout.cancel(false);
@@ -146,10 +152,10 @@ public class ConcurrentRunner {
             switch (task.state()) {
                 case SUCCESS -> {
                     JobLog.log(job.getId(), JobStatus.SUCCEEDED, elapsedMs, attemptLabel(job, attempt));
-                    complete(job.getId(), JobStatus.SUCCEEDED);
+                    complete(new JobResult(job.getId(), JobStatus.SUCCEEDED, attempt, priorMs + elapsedMs, ""));
                 }
-                case FAILED -> onAttemptFailed(job, attempt, JobStatus.FAILED, elapsedMs,
-                        task.exceptionNow().toString());
+                case FAILED -> onAttemptFailed(job, attempt, JobStatus.FAILED, elapsedMs, priorMs + elapsedMs,
+                        describe(task.exceptionNow()));
                 case CANCELLED -> {
                     // The timer won and has already handled this attempt.
                     // Clear its interrupt so it can't leak into this thread's next job.
@@ -160,29 +166,31 @@ public class ConcurrentRunner {
         }
 
         /** Runs on the timer thread when an attempt's timeout expires. */
-        private void onTimeout(Job job, int attempt, FutureTask<Void> task) {
+        private void onTimeout(Job job, int attempt, long priorMs, FutureTask<Void> task) {
             // cancel() succeeds only if the task hasn't completed yet, so an
             // attempt that finishes at this exact moment is still handled once.
             if (task.cancel(true)) { // true = interrupt the worker running it
-                onAttemptFailed(job, attempt, JobStatus.TIMED_OUT, job.getTimeout().toMillis(),
-                        "exceeded timeout of " + job.getTimeout().toMillis() + " ms");
+                long timeoutMs = job.getTimeout().toMillis();
+                onAttemptFailed(job, attempt, JobStatus.TIMED_OUT, timeoutMs, priorMs + timeoutMs,
+                        "exceeded timeout of " + timeoutMs + " ms");
             }
         }
 
         /** Retries the job if it has retries left; otherwise records the failure as final. */
-        private void onAttemptFailed(Job job, int attempt, JobStatus status, long elapsedMs, String reason) {
+        private void onAttemptFailed(Job job, int attempt, JobStatus status, long attemptMs, long totalMs,
+                                     String reason) {
             if (attempt <= job.getMaxRetries()) {
                 int nextAttempt = attempt + 1;
                 long delayMs = backoffMs(nextAttempt);
-                JobLog.log(job.getId(), "RETRYING", elapsedMs, attemptLabel(job, attempt)
+                JobLog.log(job.getId(), "RETRYING", attemptMs, attemptLabel(job, attempt)
                         + status + ", next attempt in " + delayMs + " ms: " + reason);
                 // The job is not complete, so dependents stay blocked and the
                 // latch is not counted down until a later attempt settles it.
-                timer.schedule(() -> pool.execute(() -> execute(job, nextAttempt)),
+                timer.schedule(() -> pool.execute(() -> execute(job, nextAttempt, totalMs)),
                         delayMs, TimeUnit.MILLISECONDS);
             } else {
-                JobLog.log(job.getId(), status, elapsedMs, attemptLabel(job, attempt) + reason);
-                complete(job.getId(), status);
+                JobLog.log(job.getId(), status, attemptMs, attemptLabel(job, attempt) + reason);
+                complete(new JobResult(job.getId(), status, attempt, totalMs, reason));
             }
         }
 
@@ -190,11 +198,17 @@ public class ConcurrentRunner {
             return job.getMaxRetries() == 0 ? "" : "[attempt " + attempt + "/" + (job.getMaxRetries() + 1) + "] ";
         }
 
-        private void complete(String jobId, JobStatus status) {
+        /** The exception's message, or its type when it has none (e.g. a bare NullPointerException). */
+        private static String describe(Throwable error) {
+            return error.getMessage() != null ? error.getMessage() : error.getClass().getName();
+        }
+
+        private void complete(JobResult result) {
             // Publish the result BEFORE releasing dependents: the thread that
             // drops a dependent's count to zero reads this status to decide
             // whether the dependent runs or is skipped.
-            results.put(jobId, status);
+            String jobId = result.jobId();
+            results.put(jobId, result);
 
             for (String dependentId : graph.getDependents(jobId)) {
                 // decrementAndGet is atomic, so exactly one thread sees zero and
@@ -210,13 +224,16 @@ public class ConcurrentRunner {
 
         /** Called exactly once per job, when its last dependency has finished. */
         private void onReady(Job job) {
-            boolean depsSucceeded = job.getDependsOn().stream()
-                    .allMatch(dep -> results.get(dep) == JobStatus.SUCCEEDED);
-            if (depsSucceeded) {
-                pool.execute(() -> execute(job, 1));
+            Optional<JobResult> failedDep = job.getDependsOn().stream()
+                    .map(results::get)
+                    .filter(dep -> dep.status() != JobStatus.SUCCEEDED)
+                    .findFirst();
+            if (failedDep.isEmpty()) {
+                pool.execute(() -> execute(job, 1, 0));
             } else {
-                JobLog.log(job.getId(), JobStatus.SKIPPED, 0, "a dependency did not succeed");
-                complete(job.getId(), JobStatus.SKIPPED); // cascades to its dependents
+                String reason = "dependency '" + failedDep.get().jobId() + "' " + failedDep.get().status();
+                JobLog.log(job.getId(), JobStatus.SKIPPED, 0, reason);
+                complete(JobResult.skipped(job.getId(), reason)); // cascades to its dependents
             }
         }
     }
