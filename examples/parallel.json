@@ -1,0 +1,9 @@
+{
+  "jobs": [
+    { "id": "fetch-users",    "sleepMs": 1000 },
+    { "id": "fetch-orders",   "sleepMs": 1000 },
+    { "id": "fetch-products", "sleepMs": 1000 },
+    { "id": "fetch-reviews",  "sleepMs": 1000 },
+    { "id": "build-report",   "sleepMs": 500, "dependsOn": ["fetch-users", "fetch-orders", "fetch-products", "fetch-reviews"] }
+  ]
+}

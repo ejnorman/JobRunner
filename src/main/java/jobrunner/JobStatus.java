@@ -1,3 +1,5 @@
+package jobrunner;
+
 public enum JobStatus {
     SUCCEEDED,
     FAILED,
